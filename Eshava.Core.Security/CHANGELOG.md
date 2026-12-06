@@ -3,6 +3,25 @@
 Notable changes per released version of `Eshava.Core.Security`, newest first. Versions before 1.0.1
 are not documented here — the Git history is the source for those.
 
+## 1.1.0
+
+### Changed
+
+* **`PasswordAlgorithmEngine` hashes passwords with PBKDF2 and HMAC-SHA256 at 600,000 iterations**, a
+  32-byte salt and a 32-byte hash, instead of HMAC-SHA1 at 1,000 iterations with 256 bytes each. The hash
+  describes itself: `$pbkdf2-sha256$<iterations>$<base64>`; the salt stays a value of its own. `Verify`
+  takes the iteration count from the stored value, so raising it later only changes what `Hash` writes. A
+  constructor taking the iteration count sets it for new hashes.
+* **Breaking: a hash written by 1.0.2 or earlier no longer verifies.** `Verify` refuses every value without
+  a recognised prefix. Stored passwords have to be set anew.
+* Hashes are compared in constant time.
+
+### Added
+
+* **`HashSecret` and `VerifySecret`** for long random secrets a system generates, such as client secrets:
+  a salted SHA-256, stored as `$sha256$<base64>`, without a work factor — a secret's length is what protects
+  it, and it may be checked on every request. A password hash does not verify as a secret, nor the reverse.
+
 ## 1.0.2
 
 ### Changed
