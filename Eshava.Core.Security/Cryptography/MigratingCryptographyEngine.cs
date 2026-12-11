@@ -1,5 +1,6 @@
 ﻿#if NET8_0_OR_GREATER
 using System;
+using System.Security.Cryptography;
 using Eshava.Core.Security.Cryptography.Constants;
 using Eshava.Core.Security.Cryptography.Interfaces;
 
@@ -9,8 +10,10 @@ namespace Eshava.Core.Security.Cryptography
 	/// For the move from <see cref="RijndaelEngine"/> to <see cref="AesGcmEngine"/>:
 	/// reads a value in the AES-GCM format through AES-GCM and anything else through the legacy engine,
 	/// and writes through AES-GCM once an active key id is set, through the legacy engine until then.
+	/// Through <see cref="IBoundSymmetricCryptographyEngine"/> it writes the bound format and reads the bound format
+	/// or a legacy value - never an unbound AES-GCM value, which belongs to the unbound interface.
 	/// </summary>
-	public class MigratingCryptographyEngine : ISymmetricCryptographyEngine
+	public class MigratingCryptographyEngine : ISymmetricCryptographyEngine, IBoundSymmetricCryptographyEngine
 	{
 		private readonly AesGcmEngine _aesGcmEngine;
 		private readonly ISymmetricCryptographyEngine _legacyEngine;
@@ -60,6 +63,39 @@ namespace Eshava.Core.Security.Cryptography
 			return AesGcmEngine.IsAesGcmFormat(encryptedData)
 				? _aesGcmEngine.Decrypt(encryptedData)
 				: _legacyEngine.Decrypt(encryptedData);
+		}
+
+		/// <summary>
+		/// The bound format once an active key id is set; until then the legacy engine, which cannot bind,
+		/// so purpose and record id are checked but not stored.
+		/// </summary>
+		public byte[] Encrypt(string input, string purpose, Guid recordId)
+		{
+			if (_aesGcmEngine.CanEncrypt)
+			{
+				return _aesGcmEngine.Encrypt(input, purpose, recordId);
+			}
+
+			AesGcmEngine.CheckContext(purpose, recordId);
+
+			return _legacyEngine.Encrypt(input);
+		}
+
+		public string Decrypt(byte[] encryptedData, string purpose, Guid recordId)
+		{
+			if (AesGcmEngine.IsBoundAesGcmFormat(encryptedData))
+			{
+				return _aesGcmEngine.Decrypt(encryptedData, purpose, recordId);
+			}
+
+			if (AesGcmEngine.IsAesGcmFormat(encryptedData))
+			{
+				throw new CryptographicException("The value is in the unbound AES-GCM format and cannot be read bound.");
+			}
+
+			AesGcmEngine.CheckContext(purpose, recordId);
+
+			return _legacyEngine.Decrypt(encryptedData);
 		}
 	}
 }

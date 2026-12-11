@@ -12,16 +12,22 @@ namespace Eshava.Core.Security.Cryptography
 {
 	/// <summary>
 	/// AES-GCM with a random nonce per value and a key id stored in every value.
-	/// Layout: magic (3 bytes, base64 "ESG1"), key id length (1 byte), key id (ASCII), nonce (12 bytes), ciphertext, tag (16 bytes).
+	/// Layout: magic (3 bytes), key id length (1 byte), key id (ASCII), nonce (12 bytes), ciphertext, tag (16 bytes).
 	/// Magic, length and key id are authenticated as associated data.
+	/// An unbound value starts with the magic whose base64 is "ESG1", a value bound to a purpose and a record id
+	/// with the one whose base64 is "ESB1"; for a bound value purpose and record id are part of the associated data.
 	/// </summary>
-	public class AesGcmEngine : ISymmetricCryptographyEngine
+	public class AesGcmEngine : ISymmetricCryptographyEngine, IBoundSymmetricCryptographyEngine
 	{
 		private const int KEY_SIZE = 32;
 		private const int NONCE_SIZE = 12;
 		private const int TAG_SIZE = 16;
+		private const int MAGIC_SIZE = 3;
 		private const int KEY_ID_MAX_LENGTH = 16;
-		private static readonly byte[] _magic = { 0x11, 0x21, 0xB5 };
+		private const int PURPOSE_MAX_LENGTH = 100;
+		private const int RECORD_ID_SIZE = 16;
+		private static readonly byte[] _unboundMagic = { 0x11, 0x21, 0xB5 };
+		private static readonly byte[] _boundMagic = { 0x11, 0x20, 0x75 };
 
 		private readonly Dictionary<string, byte[]> _keys;
 		private readonly string _activeKeyId;
@@ -65,14 +71,21 @@ namespace Eshava.Core.Security.Cryptography
 		public bool CanEncrypt => _activeKeyId is not null;
 
 		/// <summary>
-		/// Whether the value carries the header of this engine's format.
-		/// Says nothing about whether it can be decrypted.
+		/// Whether the value carries the header of the unbound format ("ESG1").
+		/// Says nothing about whether it can be decrypted. A bound value is not in this format.
 		/// </summary>
 		public static bool IsAesGcmFormat(byte[] encryptedData)
 		{
-			return encryptedData is not null
-				&& encryptedData.Length >= _magic.Length
-				&& encryptedData.AsSpan(0, _magic.Length).SequenceEqual(_magic);
+			return StartsWith(encryptedData, _unboundMagic);
+		}
+
+		/// <summary>
+		/// Whether the value carries the header of the bound format ("ESB1").
+		/// Says nothing about whether it can be decrypted.
+		/// </summary>
+		public static bool IsBoundAesGcmFormat(byte[] encryptedData)
+		{
+			return StartsWith(encryptedData, _boundMagic);
 		}
 
 		/// <summary>
@@ -86,6 +99,26 @@ namespace Eshava.Core.Security.Cryptography
 
 		public byte[] Encrypt(string input)
 		{
+			return Encrypt(input, _unboundMagic, Array.Empty<byte>());
+		}
+
+		public string Decrypt(byte[] encryptedData)
+		{
+			return Decrypt(encryptedData, _unboundMagic, Array.Empty<byte>());
+		}
+
+		public byte[] Encrypt(string input, string purpose, Guid recordId)
+		{
+			return Encrypt(input, _boundMagic, CreateContext(purpose, recordId));
+		}
+
+		public string Decrypt(byte[] encryptedData, string purpose, Guid recordId)
+		{
+			return Decrypt(encryptedData, _boundMagic, CreateContext(purpose, recordId));
+		}
+
+		private byte[] Encrypt(string input, byte[] magic, byte[] context)
+		{
 			if (input is null)
 			{
 				throw new ArgumentNullException(nameof(input));
@@ -98,14 +131,14 @@ namespace Eshava.Core.Security.Cryptography
 
 			var keyId = Encoding.ASCII.GetBytes(_activeKeyId);
 			var plaintext = Encoding.Unicode.GetBytes(input);
-			var headerLength = _magic.Length + 1 + keyId.Length;
+			var headerLength = MAGIC_SIZE + 1 + keyId.Length;
 			var output = new byte[headerLength + NONCE_SIZE + plaintext.Length + TAG_SIZE];
 
-			_magic.CopyTo(output, 0);
-			output[_magic.Length] = (byte)keyId.Length;
-			keyId.CopyTo(output, _magic.Length + 1);
+			magic.CopyTo(output, 0);
+			output[MAGIC_SIZE] = (byte)keyId.Length;
+			keyId.CopyTo(output, MAGIC_SIZE + 1);
 
-			var header = output.AsSpan(0, headerLength);
+			var associatedData = CreateAssociatedData(output.AsSpan(0, headerLength), context);
 			var nonce = output.AsSpan(headerLength, NONCE_SIZE);
 			var ciphertext = output.AsSpan(headerLength + NONCE_SIZE, plaintext.Length);
 			var tag = output.AsSpan(headerLength + NONCE_SIZE + plaintext.Length, TAG_SIZE);
@@ -114,39 +147,41 @@ namespace Eshava.Core.Security.Cryptography
 
 			using (var aesGcm = new AesGcm(_keys[_activeKeyId], TAG_SIZE))
 			{
-				aesGcm.Encrypt(nonce, plaintext, ciphertext, tag, header);
+				aesGcm.Encrypt(nonce, plaintext, ciphertext, tag, associatedData);
 			}
 
 			return output;
 		}
 
-		public string Decrypt(byte[] encryptedData)
+		private string Decrypt(byte[] encryptedData, byte[] magic, byte[] context)
 		{
 			if (encryptedData is null)
 			{
 				throw new ArgumentNullException(nameof(encryptedData));
 			}
 
-			if (!IsAesGcmFormat(encryptedData) || encryptedData.Length < _magic.Length + 1)
+			if (!StartsWith(encryptedData, magic) || encryptedData.Length < MAGIC_SIZE + 1)
 			{
-				throw new CryptographicException("The value is not in the AES-GCM format.");
+				throw new CryptographicException(Object.ReferenceEquals(magic, _boundMagic)
+					? "The value is not in the bound AES-GCM format."
+					: "The value is not in the AES-GCM format.");
 			}
 
-			var keyIdLength = encryptedData[_magic.Length];
-			var headerLength = _magic.Length + 1 + keyIdLength;
+			var keyIdLength = encryptedData[MAGIC_SIZE];
+			var headerLength = MAGIC_SIZE + 1 + keyIdLength;
 			if (keyIdLength < 1 || keyIdLength > KEY_ID_MAX_LENGTH || encryptedData.Length < headerLength + NONCE_SIZE + TAG_SIZE)
 			{
 				throw new CryptographicException("The value is not in the AES-GCM format.");
 			}
 
-			var keyId = Encoding.ASCII.GetString(encryptedData, _magic.Length + 1, keyIdLength);
+			var keyId = Encoding.ASCII.GetString(encryptedData, MAGIC_SIZE + 1, keyIdLength);
 			if (!_keys.TryGetValue(keyId, out var key))
 			{
 				throw new CryptographicException($"The value names the key id '{(IsValidKeyId(keyId) ? keyId : "?")}', which is not configured.");
 			}
 
 			var ciphertextLength = encryptedData.Length - headerLength - NONCE_SIZE - TAG_SIZE;
-			var header = encryptedData.AsSpan(0, headerLength);
+			var associatedData = CreateAssociatedData(encryptedData.AsSpan(0, headerLength), context);
 			var nonce = encryptedData.AsSpan(headerLength, NONCE_SIZE);
 			var ciphertext = encryptedData.AsSpan(headerLength + NONCE_SIZE, ciphertextLength);
 			var tag = encryptedData.AsSpan(headerLength + NONCE_SIZE + ciphertextLength, TAG_SIZE);
@@ -154,10 +189,58 @@ namespace Eshava.Core.Security.Cryptography
 
 			using (var aesGcm = new AesGcm(key, TAG_SIZE))
 			{
-				aesGcm.Decrypt(nonce, ciphertext, tag, plaintext, header);
+				aesGcm.Decrypt(nonce, ciphertext, tag, plaintext, associatedData);
 			}
 
 			return Encoding.Unicode.GetString(plaintext);
+		}
+
+		/// <summary>
+		/// The purpose's length (1 byte), the purpose (ASCII) and the record id (16 bytes, big-endian).
+		/// The length prefix keeps two different pairs from ever giving the same bytes.
+		/// </summary>
+		private static byte[] CreateContext(string purpose, Guid recordId)
+		{
+			CheckContext(purpose, recordId);
+
+			var context = new byte[1 + purpose.Length + RECORD_ID_SIZE];
+			context[0] = (byte)purpose.Length;
+			Encoding.ASCII.GetBytes(purpose, 0, purpose.Length, context, 1);
+			recordId.TryWriteBytes(context.AsSpan(1 + purpose.Length), bigEndian: true, out _);
+
+			return context;
+		}
+
+		/// <summary>
+		/// Throws unless the purpose is 1 to 100 characters of [a-z0-9._-] and the record id is not empty.
+		/// </summary>
+		internal static void CheckContext(string purpose, Guid recordId)
+		{
+			if (!IsValidPurpose(purpose))
+			{
+				throw new ArgumentException($"The purpose '{purpose}' is invalid. Allowed are 1 to {PURPOSE_MAX_LENGTH} characters of lower-case letters, digits, '.', '_' and '-'.", nameof(purpose));
+			}
+
+			if (recordId == Guid.Empty)
+			{
+				throw new ArgumentException("The record id must not be empty.", nameof(recordId));
+			}
+		}
+
+		private static byte[] CreateAssociatedData(ReadOnlySpan<byte> header, byte[] context)
+		{
+			var associatedData = new byte[header.Length + context.Length];
+			header.CopyTo(associatedData);
+			context.CopyTo(associatedData, header.Length);
+
+			return associatedData;
+		}
+
+		private static bool StartsWith(byte[] encryptedData, byte[] magic)
+		{
+			return encryptedData is not null
+				&& encryptedData.Length >= MAGIC_SIZE
+				&& encryptedData.AsSpan(0, MAGIC_SIZE).SequenceEqual(magic);
 		}
 
 		private static bool IsValidKeyId(string keyId)
@@ -165,6 +248,13 @@ namespace Eshava.Core.Security.Cryptography
 			return !String.IsNullOrEmpty(keyId)
 				&& keyId.Length <= KEY_ID_MAX_LENGTH
 				&& keyId.All(character => (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9'));
+		}
+
+		private static bool IsValidPurpose(string purpose)
+		{
+			return !String.IsNullOrEmpty(purpose)
+				&& purpose.Length <= PURPOSE_MAX_LENGTH
+				&& purpose.All(character => (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9') || character == '.' || character == '_' || character == '-');
 		}
 
 		private static byte[] DecodeKey(AesGcmKey key)

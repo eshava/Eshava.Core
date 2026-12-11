@@ -3,6 +3,16 @@
 Notable changes per released version of `Eshava.Core.Security`, newest first. Versions before 1.0.1
 are not documented here — the Git history is the source for those.
 
+## Unreleased
+
+### Added
+
+* **`IBoundSymmetricCryptographyEngine`**: encrypting a value bound to a purpose and a record id, both
+  authenticated as associated data and not stored, so a value copied into another field or record no longer
+  decrypts. Implemented by `AesGcmEngine` and `MigratingCryptographyEngine`.
+* **A bound format with a header of its own**, base64 prefix `ESB1`, and `AesGcmEngine.IsBoundAesGcmFormat`.
+  The unbound format (`ESG1`) is unchanged; values written before stay readable.
+
 ## 1.1.0
 
 ### Changed

@@ -7,7 +7,7 @@ Extension to secure data worthy of protection
 * Checksum
 	* Fletcher's checksum
 * Cryptography
-	* AES-GCM engine (symmetric, authenticated, with a key ring) — .NET 8 and above
+	* AES-GCM engine (symmetric, authenticated, with a key ring, optionally bound to a purpose and a record) — .NET 8 and above
 	* Rijndael engine (symmetric)
 	* Migrating engine, reading both and writing AES-GCM
 * Hash
@@ -57,6 +57,34 @@ var secret = engine.Decrypt(Convert.FromBase64String(stored));
   a key that is not 256 bits, an active key id that names no key.
 * `GenerateKeys` returns a fresh 256-bit key and an empty IV, and never changes the settings.
 * A random 96-bit nonce is safe for about 2^32 encryptions per key.
+
+### Binding a value to its place
+
+A value that is only authenticated can still be copied: someone who can write the database but does not
+hold the key can move a ciphertext from one field or record into another, where the application reads it
+and may send it somewhere else. `IBoundSymmetricCryptographyEngine` closes that. Its `Encrypt` and
+`Decrypt` take a **purpose** — the field, for example `"servicehook.secret"` — and the **id of the record**
+holding the value, a `Guid` the caller knows before it writes:
+
+```csharp
+IBoundSymmetricCryptographyEngine engine = new AesGcmEngine(settings);
+var stored = engine.Encrypt("secret", "servicehook.secret", record.RowGuid);
+var secret = engine.Decrypt(stored, "servicehook.secret", record.RowGuid);
+```
+
+* **Purpose and record id are authenticated, not stored.** Decrypting with another purpose or another
+  record id throws a `CryptographicException`.
+* **A bound value has a header of its own**: magic `0x11 0x20 0x75`, whose base64 is `ESB1`; the rest of
+  the layout is the one above. `AesGcmEngine.IsBoundAesGcmFormat` tells it apart, and `LIKE 'ESB1%'`
+  finds it in a database.
+* **The two formats never cross**: the bound interface refuses an unbound value and the unbound one a
+  bound value. A store moving from unbound to bound values decrypts through the one and encrypts through
+  the other.
+* The purpose is 1 to 100 characters of `[a-z0-9._-]`; the record id must not be `Guid.Empty`. Both are
+  checked on every call and throw an `ArgumentException` otherwise.
+* `AesGcmEngine` and `MigratingCryptographyEngine` implement both interfaces. Through the bound one the
+  migrating engine writes the bound format once an active key id is set, and reads a bound or a legacy
+  value — never an unbound AES-GCM value.
 
 ### Registering more than one engine
 
